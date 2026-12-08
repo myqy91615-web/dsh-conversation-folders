@@ -5,7 +5,7 @@
  *    与「复制 ID」之间插入一行「删除对话及其内容」；点击后弹出自定义确认框：
  *    「将会删除对话及其所有内容，请谨慎考虑。」确认后调用插件的 Host 接口
  *    POST /conversation-folders/api/delete-session，删除会话及其全部内容
- *    （会话产物 + 会话文件夹 + 对话记录 + 分类文件 + 状态映射）。
+ *    （会话产物 + 会话文件夹 + 对话记录 + 平铺文件 + 状态映射）。
  * 2) 侧栏「更多」菜单里的「会话文件夹」入口：注册 main 面板（key =
  *    conversation-folders）与 sidebar.panellist 图标，打开后是一个管理页：
  *    查看映射（会话 → 文件夹）、打开文件夹、立即整理、检查更新。
@@ -34,7 +34,7 @@ window.__ModuleLoader__.load({
         close: '关闭',
 
         panelName: '会话文件夹',
-        panelSub: '每个对话的专属文件夹：查看映射、打开文件夹、立即整理、检查更新。',
+        panelSub: '每个对话一个专属文件夹：文件都放在这个文件夹里，不会再自动搬移；文件夹名在第一轮对话后固定为对话标题。',
         refresh: '刷新',
         loading: '加载中…',
         checkUpdate: '检查更新',
@@ -48,10 +48,12 @@ window.__ModuleLoader__.load({
         minutes: '{n} 分钟',
         empty: '还没有任何会话文件夹映射。在与工作区里的对话聊一句后，这里会出现它的文件夹。',
         openFolder: '打开文件夹',
+        openSessionFolder: '打开对话文件夹',
+        availableInConversation: '对话文件夹：',
         organize: '立即整理',
         notLive: '该会话当前未在运行：先打开这个对话，再点「立即整理」。',
         renamed: '已按对话标题更新文件夹名。',
-        movedN: '本次整理 {n} 个文件。',
+        movedN: '已把 {n} 个文件整理到会话文件夹。',
         noMove: '本次没有需要整理的新文件。',
         latest: '最新版本',
         upToDate: '已是最新版本（{v}）。',
@@ -83,7 +85,7 @@ window.__ModuleLoader__.load({
         close: 'Close',
 
         panelName: 'Conversation folders',
-        panelSub: 'A dedicated folder per conversation: mappings, open folder, organize now, check updates.',
+        panelSub: 'A dedicated folder per conversation: files stay in this folder and are never moved automatically; the name is fixed to the conversation title after the first round.',
         refresh: 'Refresh',
         loading: 'Loading…',
         checkUpdate: 'Check for updates',
@@ -97,10 +99,11 @@ window.__ModuleLoader__.load({
         minutes: '{n} min',
         empty: 'No conversation folder mappings yet. Send a message in a workspace conversation and its folder appears here.',
         openFolder: 'Open folder',
+        openSessionFolder: 'Open conversation folder',
         organize: 'Organize now',
         notLive: 'That session is not running: open the conversation first, then try again.',
         renamed: 'Folder renamed to the conversation title.',
-        movedN: 'Organized {n} file(s).',
+        movedN: 'Organized {n} file(s) into the conversation folder.',
         noMove: 'Nothing new to organize.',
         latest: 'Latest version',
         upToDate: 'Up to date ({v}).',
@@ -409,6 +412,35 @@ window.__ModuleLoader__.load({
       ));
     }
 
+    /* ---------------- 会话菜单：打开该对话的文件文件夹 ---------------- */
+
+    /**
+     * 会话「…」菜单中的一行：直接在资源管理器打开该对话的专属文件夹。
+     * v0.6.0 起所有文件都平铺在这个文件夹里，点一下就能看到对话产出的全部文件。
+     */
+    function OpenFolderMenuItem(props) {
+      const [failed, setFailed] = React.useState('');
+      const onClick = async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        try {
+          await apiPost('/open-folder', { sessionId: props.sessionId });
+          setFailed('');
+        } catch (error) {
+          setFailed(t('openFailed') + ' ' + ((error && error.message) ? error.message : String(error)));
+        }
+        // 关闭「…」菜单：让焦点离开菜单项，宿主的下一次外部点击/键盘事件即可收起
+        try { if (document.activeElement && typeof document.activeElement.blur === 'function') document.activeElement.blur(); } catch { /* ignore */ }
+        try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch { /* ignore */ }
+      };
+      return h('button', {
+        type: 'button', role: 'menuitem', className: 'cf-menu-item',
+        'data-cf-menu-item': 'open-session-folder',
+        title: failed.length > 0 ? failed : t('openSessionFolder'),
+        onClick
+      }, h('span', { className: 'cf-menu-icon', 'aria-hidden': true }, folderIcon(16)), h('span', null, t('openSessionFolder')));
+    }
+
     /* ---------------- 侧栏面板：会话文件夹管理页 ---------------- */
 
     const formatTime = (value) => {
@@ -504,8 +536,10 @@ window.__ModuleLoader__.load({
         try {
           const result = await apiPost('/organize-session', { sessionId: entry.sessionId });
           const moved = Array.isArray(result.moved) ? result.moved : [];
+          const flattened = Number.isFinite(result.flattened) ? result.flattened : 0;
+          const count = moved.length + flattened;
           if (result.renamed === true) setNotice(tr('renamed'));
-          else if (moved.length > 0) setNotice(tr('movedN', { n: moved.length }));
+          else if (count > 0) setNotice(tr('movedN', { n: count }));
           else setNotice(tr('noMove'));
           if (result.renameError && result.renamed !== true) setError(String(result.renameError));
           await load();
@@ -626,11 +660,17 @@ window.__ModuleLoader__.load({
           }
         } catch { /* 默认中文 */ }
 
-        // 会话菜单：在「归档会话」(400) 与「复制ID」(450) 之间插入删除行
+        // 会话菜单：在「归档会话」(400) 与「复制ID」(450) 之间插入「打开对话文件夹」「删除对话及其内容」
+        ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.register({
+          name: 'sidebar.workspaces.session.menu.item',
+          id: 'conversation-folders-open',
+          order: 425
+        }, OpenFolderMenuItem));
+
         ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.register({
           name: 'sidebar.workspaces.session.menu.item',
           id: 'conversation-folders-delete',
-          order: 425
+          order: 435
         }, DeleteMenuItem));
 
         // 确认框：渲染在框架级浮层

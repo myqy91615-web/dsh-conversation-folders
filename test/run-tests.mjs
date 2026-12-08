@@ -15,6 +15,7 @@ import {
   folderTokenFor,
   isLinkLike,
   linkOrCopy,
+  moveToRecycleBin,
   pathExists,
   removeFolderIfSafe,
   removeJunction,
@@ -39,6 +40,7 @@ import {
   renderUserSection,
   textBlocksToMarkdown
 } from "../lib/transcript.js";
+import { flattenFolder, originalNameFor, uniqueTargetName } from "../lib/flatten.js";
 
 let passed = 0;
 let failed = 0;
@@ -166,6 +168,30 @@ async function main() {
       await writeFile(join(target, "keep.txt"), "keep");
       await assert.rejects(() => removeFolderIfSafe({ sessionId: "x", workspacePath: ws, folder: join(target, "keep.txt") }));
       await readFile(join(target, "keep.txt"));
+    });
+    await test("moveToRecycleBin 把文件夹移入回收站（仅 Windows）", async () => {
+      if (process.platform !== "win32") {
+        console.log("      （跳过：非 Windows 平台不提供回收站）");
+        return;
+      }
+      const ws = join(root, "ws-rb");
+      const folder = join(ws, "会话-recycle-test");
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, "marker.txt"), "bin");
+      await moveToRecycleBin(folder);
+      await assert.rejects(() => readFile(join(folder, "marker.txt")), /ENOENT/);
+      // 回收站里应出现该文件夹；查完立刻从回收站永久删除，避免污染用户回收站
+      const { execFileSync } = await import("node:child_process");
+      const name = "会话-recycle-test";
+      const script =
+        "$s = New-Object -ComObject Shell.Application; " +
+        "$items = @($s.NameSpace(10).Items() | Where-Object { $_.Name -eq '" + name + "' }); " +
+        "Write-Output $items.Count; " +
+        "$items | ForEach-Object { $_.InvokeVerb('DELETE') }";
+      const out = execFileSync("powershell.exe", [
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script
+      ], { encoding: "utf8" });
+      assert.ok(Number.parseInt(out.trim(), 10) >= 1, "回收站里应能看到被删除的文件夹");
     });
 
     console.log("== 会话产物存在性扫描 ==");
@@ -323,6 +349,23 @@ async function main() {
     assert.ok(header.includes("session-x"));
     assert.ok(header.includes("D:\\ws"));
   });
+  await test("文件头带会话文件夹绝对路径", () => {
+    const header = renderHeader("session-x", "D:\\ws", 1792632529640, "D:\\ws\\会话-白酒行业调研");
+    assert.ok(header.includes("- 文件夹: `D:\\ws\\会话-白酒行业调研`"), header);
+    // 未传 folder 时保持旧格式，不出现「文件夹:」行
+    const legacy = renderHeader("session-x", "D:\\ws");
+    assert.ok(!legacy.includes("- 文件夹:"), legacy);
+  });
+  await test("平铺模式整理章节写明文件位置", () => {
+    const section = renderOrganizeSection(1, [{ from: "01-表格/调研1_a.xlsx", to: "a.xlsx" }], 1792632529640, {
+      folder: "D:\\ws\\会话-白酒行业调研",
+      flat: true
+    });
+    assert.ok(section.includes("文件位置：`D:\\ws\\会话-白酒行业调研`"), section);
+    assert.ok(section.includes("平铺"), section);
+    assert.ok(section.includes("a.xlsx"), section);
+    assert.ok(!section.includes("01-表格/调研1_a.xlsx"), section);
+  });
 
   console.log("== 旧路径保活（硬链接 / 目录联接） ==");
   await test("归档文件可在原路径保留入口（硬链接，内容一致）", async () => {
@@ -361,6 +404,78 @@ async function main() {
       // 对真实目录调用 removeJunction 必须拒绝
       assert.equal(await removeJunction(real), false);
       assert.equal(await pathExists(real), true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  console.log("== 平铺迁移（lib/flatten.js） ==");
+  await test("自动命名还原为原始文件名", () => {
+    assert.equal(originalNameFor("调研1_行业数据对比.xlsx"), "行业数据对比.xlsx");
+    assert.equal(originalNameFor("调研12_a_b.md"), "a_b.md");
+    assert.equal(originalNameFor("行业数据对比.xlsx"), "行业数据对比.xlsx");
+    assert.equal(originalNameFor("调研数据.xlsx"), "调研数据.xlsx");
+    assert.equal(originalNameFor("批次7_报告.docx", "批次"), "报告.docx");
+  });
+  await test("冲突文件名生成 (2)、(3)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-cf-unique-"));
+    try {
+      await writeFile(join(dir, "a.xlsx"), "root");
+      assert.equal(uniqueTargetName(dir, "b.xlsx"), "b.xlsx");
+      assert.equal(uniqueTargetName(dir, "a.xlsx"), "a (2).xlsx");
+      await writeFile(join(dir, "a (2).xlsx"), "x");
+      assert.equal(uniqueTargetName(dir, "a.xlsx"), "a (3).xlsx");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  await test("分类子目录文件全部收回根目录，恢复原始文件名", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-cf-flat-"));
+    try {
+      const folder = join(dir, "会话-测试");
+      await mkdir(join(folder, "01-表格"), { recursive: true });
+      await mkdir(join(folder, "03-文档"), { recursive: true });
+      await writeFile(join(folder, "01-表格", "调研1_行业数据.xlsx"), "cells");
+      await writeFile(join(folder, "03-文档", "调研2_notes.md"), "notes");
+      const result = await flattenFolder(folder, { runNamePrefix: "调研", categoryTable: { "01-表格": [], "03-文档": [] } });
+      assert.equal(await readFile(join(folder, "行业数据.xlsx"), "utf8"), "cells");
+      assert.equal(await readFile(join(folder, "notes.md"), "utf8"), "notes");
+      assert.equal(result.moved.length, 2);
+      assert.deepEqual(result.removedDirs.sort(), ["01-表格", "03-文档"]);
+      await assert.rejects(() => readFile(join(folder, "01-表格", "调研1_行业数据.xlsx")), /ENOENT/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  await test("根目录已有同一文件的硬链接：删除分类副本", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-cf-flat-link-"));
+    try {
+      const folder = join(dir, "会话-测试");
+      await mkdir(join(folder, "01-表格"), { recursive: true });
+      const archived = join(folder, "01-表格", "调研1_a.xlsx");
+      await writeFile(archived, "same");
+      await linkOrCopy(archived, join(folder, "a.xlsx"));
+      const result = await flattenFolder(folder, { runNamePrefix: "调研", categoryTable: { "01-表格": [] } });
+      assert.equal(result.removedArchives.length, 1);
+      assert.equal(result.moved.length, 0);
+      assert.equal(await readFile(join(folder, "a.xlsx"), "utf8"), "same");
+      assert.deepEqual(result.removedDirs, ["01-表格"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  await test("根目录同名但不是同一文件：分类副本改名 (2)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dsh-cf-flat-conflict-"));
+    try {
+      const folder = join(dir, "会话-测试");
+      await mkdir(join(folder, "01-表格"), { recursive: true });
+      await writeFile(join(folder, "a.xlsx"), "root");
+      await writeFile(join(folder, "01-表格", "调研1_a.xlsx"), "archive");
+      const result = await flattenFolder(folder, { runNamePrefix: "调研", categoryTable: { "01-表格": [] } });
+      assert.equal(result.moved.length, 1);
+      assert.equal(result.moved[0].to, "a (2).xlsx");
+      assert.equal(await readFile(join(folder, "a.xlsx"), "utf8"), "root");
+      assert.equal(await readFile(join(folder, "a (2).xlsx"), "utf8"), "archive");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

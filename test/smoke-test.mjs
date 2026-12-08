@@ -59,6 +59,7 @@ async function main() {
     idleDelayMs: 300,
     renameToTitle: true,
     keepPaths: true,
+    deleteToRecycleBin: false, // 测试环境不污染真实回收站：删除走彻底删除分支
     chooseOutputDir: true,
     autoPromptOutputDir: false, // 默认不自动弹：弹窗由面板按钮 / /pick-output-dir 手动触发
     settleDelayMs: 50,
@@ -398,7 +399,7 @@ async function main() {
     assert.equal(JSON.parse(res.body).ok, false);
   });
 
-  console.log("== 10) 空闲整理时按对话标题重命名文件夹（只改一次） ==");
+  console.log("== 10) 第一轮结束后按对话标题重命名文件夹（只改一次），旧路径联接保留 ==");
   const SESSION_ID_4 = "session-abcdef12-3456-7890-abcd-ef1234567890";
   const s4 = makeSession(SESSION_ID_4, wsRoot);
   liveSessions.set(SESSION_ID_4, s4);
@@ -413,7 +414,7 @@ async function main() {
   fire(s4, turnEndEvent(1));
   await sleep(700); // 空闲整理：改为标题名
   const titledFolder4 = join(wsRoot, "会话-年度总结 我的2026");
-  await check("空闲整理时文件夹改为对话标题", async () => {
+  await check("turn/end 后文件夹改为对话标题", async () => {
     assert.equal(await pathExists(titledFolder4), true);
     assert.equal(workingDirState.get(SESSION_ID_4), titledFolder4);
   });
@@ -424,10 +425,11 @@ async function main() {
     // 旧路径能直接打开文件夹里的文件（对话里的旧绝对路径依旧可用）
     assert.equal(await pathExists(join(tokenFolder4, "对话记录.md")), true);
   });
-  await check("改名后对话记录随文件夹移动并标注改名", async () => {
+  await check("改名后对话记录随文件夹移动并同步新路径", async () => {
     const text = await readFile(join(titledFolder4, "对话记录.md"), "utf8");
     assert.ok(text.includes("# 对话记录"), text);
-    assert.ok(text.includes("文件夹名已按对话标题更新为"), text);
+    assert.ok(text.includes("- 文件夹: `" + titledFolder4 + "`"), text);
+    assert.ok(!text.includes("- 文件夹: `" + tokenFolder4 + "`"), text);
   });
   titles.set(SESSION_ID_4, snapshot("另一个标题"));
   fire(s4, turnEndEvent(2));
@@ -582,6 +584,253 @@ async function main() {
     // 输出根目录本身保留（用户选的位置不该被删）
     assert.equal(await pathExists(outputRoot), true);
   });
+
+  console.log("== 15) 平铺模式（categorize: false）：文件留在根目录、对话记录给出文件夹路径 ==");
+  {
+    const root2 = await mkdtemp(join(tmpdir(), "dsh-cf-smoke-flat-"));
+    const fakeHome2 = join(root2, "dsh-home");
+    const wsRootFlat = join(root2, "workspace");
+    await mkdir(wsRootFlat, { recursive: true });
+    const listeners2 = new Map();
+    const live2 = new Map();
+    const wdir2 = new Map();
+    const wsys2 = [{ id: "ws-flat", path: wsRootFlat, title: "平铺工作区" }];
+    const titles2 = new Map();
+    let picked2 = null;
+    const config2 = { ...config, categorize: false, idleDelayMs: 300 };
+    const ctx2 = {
+      config: config2,
+      on(event, handler) {
+        if (!listeners2.has(event)) listeners2.set(event, []);
+        listeners2.get(event).push(handler);
+        return () => {};
+      },
+      emit(event, ...args) {
+        const arr = listeners2.get(event);
+        if (arr) for (const h of [...arr]) { try { h(...args); } catch (e) { console.log("listener error on " + event + ": " + e); } }
+      },
+      effect(fn) { fn(); },
+      get(name) {
+        if (name === "dshHomePath") return (...seg) => join(fakeHome2, ...seg);
+        if (name === "workspaceRegistry") return { list: () => wsys2 };
+        if (name === "sessions") return { get: (id) => live2.get(id) };
+        if (name === "sessionTitle") return { get: (session) => titles2.get(session.id) || { title: "", source: { kind: "fallback" }, messageSeqs: [], eventSeq: 0, updatedAt: 0 } };
+        if (name === "sessionProjections") return { stateOf: (session, key) => key === "workingDirectory" ? wdir2.get(session.id) ?? null : null };
+        if (name === "sessionQuery") return {
+          readSession: async (id) => {
+            const live = live2.get(id);
+            return { session: live?.header ?? { id }, events: live ? [...live.events] : [] };
+          }
+        };
+        if (name === "webServer") return { register: (spec) => { ctx2.webSpec = spec; } };
+        if (name === "directoryPicker") return { capability: () => ({ kind: "native", pick: async () => picked2 }) };
+        if (name === "agents" || name === "sessionPersistence") return {};
+        return undefined;
+      },
+      logger: {
+        info: (...a) => console.log("  [info] " + a.join(" ")),
+        warn: (...a) => console.log("  [warn] " + a.join(" "))
+      },
+      webSpec: null
+    };
+    apply(ctx2, config2);
+
+    const FLAT_ID = "session-77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+    const flatFolder = join(wsRootFlat, folderNameFor(FLAT_ID));
+    const session2 = {
+      id: FLAT_ID,
+      header: { version: 4, id: FLAT_ID, createdAt: Date.now(), cwd: wsRootFlat, isSeeded: false },
+      events: [],
+      append(type, data) {
+        const event = { type, seq: this.events.length, time: Date.now(), data };
+        this.events.push(event);
+        if (type === "working-directory/change") wdir2.set(FLAT_ID, data.cwd);
+        ctx2.emit("session/event", this, event);
+        return event;
+      }
+    };
+    live2.set(FLAT_ID, session2);
+    let seq2 = 500;
+    const fire2 = (event) => { session2.events.push(event); ctx2.emit("session/event", session2, event); };
+
+    fire2({
+      type: "user/message", seq: ++seq2, time: Date.now(),
+      data: { content: [{ type: "text", text: "帮我整理一批旧文件" }], source: { kind: "user", rpcId: "rpc-" + seq2 } }
+    });
+    await sleep(250);
+    await check("平铺模式：首次消息创建会话文件夹", async () => {
+      assert.equal(await pathExists(flatFolder), true);
+    });
+    await check("对话记录文件头写明文件夹绝对路径", async () => {
+      const text = await readFile(join(flatFolder, "对话记录.md"), "utf8");
+      assert.ok(text.includes("- 文件夹: `" + flatFolder + "`"), text);
+    });
+
+    // 模拟 v0.5.x 遗留的分类目录 + 用户新产出的文件
+    await mkdir(join(flatFolder, "01-表格"), { recursive: true });
+    await mkdir(join(flatFolder, "02-图表"), { recursive: true });
+    await writeFile(join(flatFolder, "01-表格", "调研1_旧数据.xlsx"), "old-cells");
+    await writeFile(join(flatFolder, "02-图表", "调研1_旧图.png"), "old-png");
+    await writeFile(join(flatFolder, "新报告.docx"), "docx");
+
+    picked2 = join(root2, "out");
+    await check("设置输出目录", async () => {
+      const req = new EventEmitter();
+      req.method = "POST";
+      req.url = "/conversation-folders/api/pick-output-dir";
+      const res = { status: 0, body: "", writeHead(status) { this.status = status; }, end(body) { this.body = String(body); } };
+      const pending = ctx2.webSpec.handler(req, res);
+      req.emit("data", Buffer.from(JSON.stringify({ sessionId: FLAT_ID })));
+      req.emit("end");
+      await pending;
+      assert.equal(res.status, 200, res.body);
+    });
+
+    fire2({ type: "turn/end", seq: ++seq2, time: Date.now(), data: { turn: 1, reason: { kind: "completed" } } });
+    await sleep(800); // 超过 idleDelayMs，空闲整理：平铺迁移 + 输出目录复制
+    await check("旧分类目录里的文件被收回根目录并恢复原名", async () => {
+      assert.equal(await readFile(join(flatFolder, "旧数据.xlsx"), "utf8"), "old-cells");
+      assert.equal(await readFile(join(flatFolder, "旧图.png"), "utf8"), "old-png");
+      assert.equal(await pathExists(join(flatFolder, "01-表格")), false);
+      assert.equal(await pathExists(join(flatFolder, "02-图表")), false);
+      // 根目录新文件保持原名、不被分类
+      assert.equal(await readFile(join(flatFolder, "新报告.docx"), "utf8"), "docx");
+    });
+    await check("对话记录整理章节写明文件位置与平铺说明", async () => {
+      const text = await readFile(join(flatFolder, "对话记录.md"), "utf8");
+      assert.ok(text.includes("文件位置：`" + flatFolder + "`"), text);
+      assert.ok(text.includes("平铺"), text);
+      assert.ok(text.includes("旧数据.xlsx"), text);
+    });
+    await check("输出目录复制根目录文件（跳过对话记录）", async () => {
+      const outDir = join(root2, "out", folderNameFor(FLAT_ID));
+      assert.equal(await readFile(join(outDir, "旧数据.xlsx"), "utf8"), "old-cells");
+      assert.equal(await pathExists(join(outDir, "对话记录.md")), false);
+    });
+    await check("/status 返回 categorize=false", async () => {
+      const req = new EventEmitter();
+      req.method = "GET";
+      req.url = "/conversation-folders/api/status";
+      const res = { status: 0, body: "", writeHead(status) { this.status = status; }, end(body) { this.body = String(body); } };
+      const pending = ctx2.webSpec.handler(req, res);
+      req.emit("end");
+      await pending;
+      assert.equal(JSON.parse(res.body).categorize, false, res.body);
+    });
+
+    await rm(root2, { recursive: true, force: true });
+  }
+
+  console.log("== 16) v0.7.0 默认行为：第一轮后改名一次、之后固定、一个对话只有一个文件夹 ==");
+  {
+    const root3 = await mkdtemp(join(tmpdir(), "dsh-cf-smoke-v7-"));
+    const fakeHome3 = join(root3, "dsh-home");
+    const wsRootV7 = join(root3, "workspace");
+    await mkdir(wsRootV7, { recursive: true });
+    const listeners3 = new Map();
+    const live3 = new Map();
+    const wdir3 = new Map();
+    const wsys3 = [{ id: "ws-v7", path: wsRootV7, title: "v0.7 工作区" }];
+    const titles3 = new Map();
+    let picked3 = null;
+    const config3 = { ...config, categorize: false, keepPaths: false, renameToTitle: true, idleDelayMs: 300 };
+    const ctx3 = {
+      config: config3,
+      on(event, handler) {
+        if (!listeners3.has(event)) listeners3.set(event, []);
+        listeners3.get(event).push(handler);
+        return () => {};
+      },
+      emit(event, ...args) {
+        const arr = listeners3.get(event);
+        if (arr) for (const h of [...arr]) { try { h(...args); } catch (e) { console.log("listener error on " + event + ": " + e); } }
+      },
+      effect(fn) { fn(); },
+      get(name) {
+        if (name === "dshHomePath") return (...seg) => join(fakeHome3, ...seg);
+        if (name === "workspaceRegistry") return { list: () => wsys3 };
+        if (name === "sessions") return { get: (id) => live3.get(id) };
+        if (name === "sessionTitle") return { get: (session) => titles3.get(session.id) || { title: "", source: { kind: "fallback" }, messageSeqs: [], eventSeq: 0, updatedAt: 0 } };
+        if (name === "sessionProjections") return { stateOf: (session, key) => key === "workingDirectory" ? wdir3.get(session.id) ?? null : null };
+        if (name === "sessionQuery") return {
+          readSession: async (id) => {
+            const live = live3.get(id);
+            return { session: live?.header ?? { id }, events: live ? [...live.events] : [] };
+          }
+        };
+        if (name === "webServer") return { register: (spec) => { ctx3.webSpec = spec; } };
+        if (name === "directoryPicker") return { capability: () => ({ kind: "native", pick: async () => picked3 }) };
+        if (name === "agents" || name === "sessionPersistence") return {};
+        return undefined;
+      },
+      logger: {
+        info: (...a) => console.log("  [info] " + a.join(" ")),
+        warn: (...a) => console.log("  [warn] " + a.join(" "))
+      },
+      webSpec: null
+    };
+    apply(ctx3, config3);
+
+    const V7_ID = "session-55555555-6666-7777-8888-999999999999";
+    const shortFolder = join(wsRootV7, folderNameFor(V7_ID));
+    const session3 = {
+      id: V7_ID,
+      header: { version: 4, id: V7_ID, createdAt: Date.now(), cwd: wsRootV7, isSeeded: false },
+      events: [],
+      append(type, data) {
+        const event = { type, seq: this.events.length, time: Date.now(), data };
+        this.events.push(event);
+        if (type === "working-directory/change") wdir3.set(V7_ID, data.cwd);
+        ctx3.emit("session/event", this, event);
+        return event;
+      }
+    };
+    live3.set(V7_ID, session3);
+    let seq3 = 900;
+    const fire3 = (event) => { session3.events.push(event); ctx3.emit("session/event", session3, event); };
+    const snapshot3 = (title) => ({ title, messageSeqs: [], source: { kind: "provider", provider: "fake" }, eventSeq: 0, updatedAt: Date.now() });
+
+    fire3({
+      type: "user/message", seq: ++seq3, time: Date.now(),
+      data: { content: [{ type: "text", text: "帮我评审一下产品需求" }], source: { kind: "user", rpcId: "rpc-" + seq3 } }
+    });
+    await sleep(250);
+    await check("第一轮开始时先用 会话-<短ID> 文件夹", async () => {
+      assert.equal(await pathExists(shortFolder), true);
+    });
+
+    titles3.set(V7_ID, snapshot3("产品需求评审"));
+    fire3({ type: "turn/end", seq: ++seq3, time: Date.now(), data: { turn: 1, reason: { kind: "completed" } } });
+    await sleep(400);
+    const titledFolder = join(wsRootV7, "会话-产品需求评审");
+    await check("第一轮结束就改为对话标题（不再等空闲）", async () => {
+      assert.equal(await pathExists(titledFolder), true);
+      assert.equal(wdir3.get(V7_ID), titledFolder);
+    });
+    await check("不再保留旧短 ID 入口（一个对话只有一个文件夹）", async () => {
+      assert.equal(await pathExists(shortFolder), false);
+    });
+    await check("对话记录里的文件夹路径同步为新路径", async () => {
+      const text = await readFile(join(titledFolder, "对话记录.md"), "utf8");
+      assert.ok(text.includes("- 文件夹: `" + titledFolder + "`"), text);
+      assert.ok(!text.includes("- 文件夹: `" + shortFolder + "`"), text);
+    });
+
+    titles3.set(V7_ID, snapshot3("完全不一样的标题"));
+    fire3({
+      type: "user/message", seq: ++seq3, time: Date.now(),
+      data: { content: [{ type: "text", text: "继续下一轮" }], source: { kind: "user", rpcId: "rpc-" + seq3 } }
+    });
+    fire3({ type: "turn/end", seq: ++seq3, time: Date.now(), data: { turn: 2, reason: { kind: "completed" } } });
+    await sleep(400);
+    await check("标题再变化也不再移动文件夹（路径固定）", async () => {
+      assert.equal(await pathExists(titledFolder), true);
+      assert.equal(await pathExists(join(wsRootV7, "会话-完全不一样的标题")), false);
+      assert.equal(await pathExists(join(wsRootV7, "会话-改过的标题")), false);
+    });
+
+    await rm(root3, { recursive: true, force: true });
+  }
 
   await rm(root, { recursive: true, force: true });
   console.log("");
